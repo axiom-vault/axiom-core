@@ -3,6 +3,7 @@
 //! Provides a high-level interface for mounting and unmounting vaults.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use fuser::{BackgroundSession, Config, MountOption, SessionACL};
@@ -65,6 +66,8 @@ pub struct MountHandle {
     mount_point: PathBuf,
     /// Keeps the background FUSE thread alive. Taken and joined on drop.
     session: Option<BackgroundSession>,
+    /// Set by the filesystem's `destroy`, i.e. once the FUSE session has ended.
+    finished: Arc<AtomicBool>,
 }
 
 impl MountHandle {
@@ -76,9 +79,7 @@ impl MountHandle {
     /// Whether the FUSE session has ended, e.g. because the filesystem was
     /// unmounted externally (`fusermount3 -u`, `umount`).
     pub fn is_finished(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_none_or(|session| session.guard.is_finished())
+        self.session.is_none() || self.finished.load(Ordering::SeqCst)
     }
 
     /// Unmount the filesystem.
@@ -98,7 +99,7 @@ impl Drop for MountHandle {
         // Join the background thread so the filesystem, and with it the vault
         // session, is dropped (closing vault files and zeroizing keys) before
         // the process can exit. Dropping a BackgroundSession alone detaches it.
-        let result = if session.guard.is_finished() {
+        let result = if self.finished.load(Ordering::SeqCst) {
             session.join()
         } else {
             info!("Unmounting vault");
@@ -160,6 +161,7 @@ pub fn mount(
 
     // Create filesystem
     let fs = VaultFilesystem::new(session, runtime);
+    let finished = fs.finished.clone();
 
     // Configure mount options
     let mut config = Config::default();
@@ -202,6 +204,7 @@ pub fn mount(
     Ok(MountHandle {
         mount_point,
         session: Some(bg_session),
+        finished,
     })
 }
 
