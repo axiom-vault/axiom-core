@@ -5,13 +5,15 @@
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use fuser::{
     BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, LockOwner, OpenFlags, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
-    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+    INodeNo, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
+    WriteFlags,
 };
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
@@ -390,6 +392,18 @@ pub struct VaultFilesystem {
     open_files: Arc<RwLock<HashMap<FileHandle, OpenFile>>>,
     next_fh: Arc<RwLock<u64>>,
     ttl: Duration,
+    /// Reports when this filesystem has been dropped. Declared last so the
+    /// vault session above is released before the flag is set.
+    pub(crate) released: ReleasedFlag,
+}
+
+/// Sets its flag when dropped.
+pub(crate) struct ReleasedFlag(pub(crate) Arc<AtomicBool>);
+
+impl Drop for ReleasedFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 // SAFETY: All components are Arc/RwLock (thread-safe) or owned Tokio Handle.
@@ -417,6 +431,7 @@ impl VaultFilesystem {
             open_files: Arc::new(RwLock::new(HashMap::new())),
             next_fh: Arc::new(RwLock::new(1)),
             ttl: Duration::from_secs(1),
+            released: ReleasedFlag(Arc::new(AtomicBool::new(false))),
         }
     }
 
@@ -731,7 +746,14 @@ impl Filesystem for VaultFilesystem {
         });
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         debug!("open: ino={}, flags={:?}", ino, flags);
 
         let session = self.session.clone();
@@ -991,6 +1013,8 @@ impl Filesystem for VaultFilesystem {
         _mode: u32,
         _umask: u32,
         _flags: i32,
+        _kill_suid_gid: bool,
+        _owner: Owner,
         reply: ReplyCreate,
     ) {
         let name_str = match name.to_str() {
@@ -1089,6 +1113,7 @@ impl Filesystem for VaultFilesystem {
         name: &OsStr,
         _mode: u32,
         _umask: u32,
+        _owner: Owner,
         reply: ReplyEntry,
     ) {
         let name_str = match name.to_str() {
@@ -1170,6 +1195,7 @@ impl Filesystem for VaultFilesystem {
         newparent: INodeNo,
         newname: &OsStr,
         flags: RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         // Exchange and whiteout have different semantics; never silently replace.
@@ -1423,6 +1449,7 @@ impl Filesystem for VaultFilesystem {
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
         _flags: Option<BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         debug!("setattr: ino={}, size={:?}", u64::from(ino), size);

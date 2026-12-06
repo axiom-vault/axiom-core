@@ -69,10 +69,10 @@ tokio-util = { version = "0.7", features = ["io"] }
 bytes = "1.5"
 
 # Database
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 
 # Desktop
-fuser = "0.18"
+fuser = "0.19"
 
 # Browser opening
 open = "5.3"

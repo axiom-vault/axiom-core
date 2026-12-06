@@ -3,6 +3,7 @@
 //! Provides a high-level interface for mounting and unmounting vaults.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use fuser::{BackgroundSession, Config, MountOption, SessionACL};
@@ -65,6 +66,9 @@ pub struct MountHandle {
     mount_point: PathBuf,
     /// Keeps the background FUSE thread alive. Taken and joined on drop.
     session: Option<BackgroundSession>,
+    /// Set once the FUSE session has ended and dropped the filesystem, which
+    /// releases its vault session.
+    released: Arc<AtomicBool>,
 }
 
 impl MountHandle {
@@ -76,9 +80,7 @@ impl MountHandle {
     /// Whether the FUSE session has ended, e.g. because the filesystem was
     /// unmounted externally (`fusermount3 -u`, `umount`).
     pub fn is_finished(&self) -> bool {
-        self.session
-            .as_ref()
-            .is_none_or(|session| session.guard.is_finished())
+        self.session.is_none() || self.released.load(Ordering::SeqCst)
     }
 
     /// Unmount the filesystem.
@@ -97,8 +99,8 @@ impl Drop for MountHandle {
         };
         // Join the background thread so the filesystem, and with it the vault
         // session, is dropped (closing vault files and zeroizing keys) before
-        // the process can exit. Dropping a BackgroundSession alone detaches it.
-        let result = if session.guard.is_finished() {
+        // the process can exit.
+        let result = if self.released.load(Ordering::SeqCst) {
             session.join()
         } else {
             info!("Unmounting vault");
@@ -106,6 +108,16 @@ impl Drop for MountHandle {
         };
         if let Err(e) = result {
             error!("Failed to unmount vault: {}", e);
+            // On Linux the unmount is lazy: a mount that is still in use is
+            // detached, and fuser stops waiting for its session after a few
+            // seconds and reports EBUSY. Keep waiting, so the vault session
+            // is still released before this returns.
+            #[cfg(target_os = "linux")]
+            if e.raw_os_error() == Some(libc::EBUSY) {
+                while !self.released.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
         }
     }
 }
@@ -160,6 +172,7 @@ pub fn mount(
 
     // Create filesystem
     let fs = VaultFilesystem::new(session, runtime);
+    let released = fs.released.0.clone();
 
     // Configure mount options
     let mut config = Config::default();
@@ -202,6 +215,7 @@ pub fn mount(
     Ok(MountHandle {
         mount_point,
         session: Some(bg_session),
+        released,
     })
 }
 
@@ -359,5 +373,66 @@ mod tests {
 
         handle.unmount();
         assert_eq!(Arc::strong_count(&session), 1);
+    }
+
+    /// Unmounting a mount that is still in use must not return before the
+    /// vault session has been released. Skipped where FUSE is unusable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_busy_unmount_waits_for_session_release() {
+        use axiomvault_common::VaultId;
+        use axiomvault_crypto::KdfParams;
+        use axiomvault_storage::MemoryProvider;
+        use axiomvault_vault::{VaultConfig, VaultTree};
+        use std::time::Duration;
+
+        if !is_fuse_available() {
+            return;
+        }
+        let creation = VaultConfig::new(
+            VaultId::new("test").unwrap(),
+            b"test-password",
+            "memory",
+            serde_json::Value::Null,
+            KdfParams::interactive(),
+        )
+        .unwrap();
+        let session = Arc::new(
+            VaultSession::unlock(
+                creation.config,
+                b"test-password",
+                Arc::new(MemoryProvider::new()),
+                VaultTree::new(),
+            )
+            .unwrap(),
+        );
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(handle) = mount(
+            session.clone(),
+            dir.path(),
+            MountOptions::default(),
+            runtime.handle().clone(),
+        ) else {
+            return;
+        };
+
+        // Keep the mount busy for longer than fuser waits for a lazily
+        // unmounted session to end.
+        let busy = std::fs::File::open(dir.path()).unwrap();
+        let (released_tx, released_rx) = std::sync::mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(7));
+            released_tx.send(()).unwrap();
+            drop(busy);
+        });
+
+        handle.unmount();
+        assert!(
+            released_rx.try_recv().is_ok(),
+            "unmount returned while the mount was still in use"
+        );
+        assert_eq!(Arc::strong_count(&session), 1);
+        releaser.join().unwrap();
     }
 }
