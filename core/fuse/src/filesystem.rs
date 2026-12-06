@@ -392,8 +392,18 @@ pub struct VaultFilesystem {
     open_files: Arc<RwLock<HashMap<FileHandle, OpenFile>>>,
     next_fh: Arc<RwLock<u64>>,
     ttl: Duration,
-    /// Set once the FUSE session has ended and `destroy` has run.
-    pub(crate) finished: Arc<AtomicBool>,
+    /// Reports when this filesystem has been dropped. Declared last so the
+    /// vault session above is released before the flag is set.
+    pub(crate) released: ReleasedFlag,
+}
+
+/// Sets its flag when dropped.
+pub(crate) struct ReleasedFlag(pub(crate) Arc<AtomicBool>);
+
+impl Drop for ReleasedFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 // SAFETY: All components are Arc/RwLock (thread-safe) or owned Tokio Handle.
@@ -421,7 +431,7 @@ impl VaultFilesystem {
             open_files: Arc::new(RwLock::new(HashMap::new())),
             next_fh: Arc::new(RwLock::new(1)),
             ttl: Duration::from_secs(1),
-            finished: Arc::new(AtomicBool::new(false)),
+            released: ReleasedFlag(Arc::new(AtomicBool::new(false))),
         }
     }
 
@@ -445,10 +455,6 @@ impl VaultFilesystem {
 }
 
 impl Filesystem for VaultFilesystem {
-    fn destroy(&mut self) {
-        self.finished.store(true, Ordering::SeqCst);
-    }
-
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         // StorageProvider has no quota API. fuser's default successful response
         // reports zero free blocks, which makes Dolphin reject nonempty copies.
