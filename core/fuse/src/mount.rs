@@ -146,24 +146,32 @@ impl MountHandle {
         // detached, and fuser stops waiting for its session after a few
         // seconds and reports EBUSY. The session, and with it the keys, is
         // then still alive.
-        if e.raw_os_error() != Some(libc::EBUSY) {
-            error!("Failed to unmount vault: {}", e);
-            return self.released.load(Ordering::SeqCst);
-        }
-        let by = if holders.is_empty() {
-            "a process that could not be identified".to_string()
-        } else {
-            holders.join(", ")
-        };
-        warn!(
-            "The mount is still in use by {by}. Waiting up to {} s for it to be released; \
-             stop again to force the unmount",
-            self.busy_wait.as_secs()
-        );
-        if self.wait_released(self.busy_wait, true) {
+        if self.released.load(Ordering::SeqCst) {
             return true;
         }
-        warn!("Forcing the unmount: programs still using the mount will get errors");
+        if e.raw_os_error() == Some(libc::EBUSY) {
+            let by = if holders.is_empty() {
+                "a process that could not be identified".to_string()
+            } else {
+                holders.join(", ")
+            };
+            warn!(
+                "The mount is still in use by {by}. Waiting up to {} s for it to be released; \
+                 stop again to force the unmount",
+                self.busy_wait.as_secs()
+            );
+            if self.wait_released(self.busy_wait, true) {
+                return true;
+            }
+            warn!("Forcing the unmount: programs still using the mount will get errors");
+        } else {
+            // The unmount itself failed, e.g. because fusermount3 is missing:
+            // the vault is still mounted and its session still running.
+            error!(
+                "Failed to unmount vault: {e}. Cutting the mount off instead; \
+                 the mount point stays unusable until it is unmounted"
+            );
+        }
         let aborted = self.connection.is_some_and(|id| {
             std::fs::write(format!("/sys/fs/fuse/connections/{id}/abort"), "1").is_ok()
         });
@@ -219,8 +227,10 @@ fn holders(mount: &Path) -> Vec<String> {
             .filter_map(|link| std::fs::read_link(link).ok())
             .any(|target| target.starts_with(mount))
         {
+            // A process chooses its own name: keep control characters out of the log.
             let name = std::fs::read_to_string(proc_dir.join("comm")).unwrap_or_default();
-            found.push(format!("{} ({pid})", name.trim()));
+            let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+            found.push(format!("{name} ({pid})"));
         }
     }
     found
@@ -246,7 +256,7 @@ fn connection_id(mount: &Path) -> Option<u32> {
             let device = fields.nth(2)?;
             let mount_point = unescape_mountinfo(fields.nth(1)?);
             let fs_type = fields.skip_while(|field| *field != b"-").nth(1)?;
-            if mount_point != mount.as_os_str().as_bytes() || !fs_type.starts_with(b"fuse") {
+            if mount_point != mount.as_os_str().as_bytes() || fs_type != b"fuse.axiomvault" {
                 return None;
             }
             let minor = device.split(|&b| b == b':').nth(1)?;
@@ -487,6 +497,7 @@ mod tests {
     /// handle must then release the vault session. Skipped where FUSE is unusable.
     #[test]
     fn test_external_unmount_ends_session() {
+        let _helper = MOUNT_HELPER.read().unwrap();
         use axiomvault_common::VaultId;
         use axiomvault_crypto::KdfParams;
         use axiomvault_storage::MemoryProvider;
@@ -544,6 +555,11 @@ mod tests {
         assert_eq!(Arc::strong_count(&session), 1);
     }
 
+    /// Held by every test that mounts for real; held exclusively by the one
+    /// that changes which mount helper is used.
+    #[cfg(target_os = "linux")]
+    static MOUNT_HELPER: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
     /// A real mount of a synthetic in-memory vault, or `None` where FUSE is
     /// unusable.
     #[cfg(target_os = "linux")]
@@ -595,6 +611,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn test_busy_unmount_waits_for_session_release() {
+        let _helper = MOUNT_HELPER.read().unwrap();
         let Some((session, _runtime, dir, handle)) = mounted() else {
             return;
         };
@@ -625,6 +642,7 @@ mod tests {
     fn test_busy_unmount_aborts_the_connection_after_the_limit() {
         use std::os::unix::fs::MetadataExt;
 
+        let _helper = MOUNT_HELPER.read().unwrap();
         let Some((session, _runtime, dir, mut handle)) = mounted() else {
             return;
         };
@@ -644,10 +662,35 @@ mod tests {
         assert!(busy.metadata().map(|m| m.ino()).is_err() || busy.sync_all().is_err());
     }
 
+    /// When the unmount itself fails, the connection is aborted all the same,
+    /// so the session does not stay alive behind a mount nobody stops.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_failed_unmount_aborts_the_connection() {
+        // Exclusive: the variable below would break the other tests' mounts.
+        let _helper = MOUNT_HELPER.write().unwrap();
+        let Some((session, _runtime, dir, handle)) = mounted() else {
+            return;
+        };
+        // fuser looks the helper up through this variable; make it fail.
+        std::env::set_var("FUSERMOUNT_PATH", "/bin/false");
+        let released = handle.unmount();
+        std::env::remove_var("FUSERMOUNT_PATH");
+
+        assert!(released);
+        assert_eq!(Arc::strong_count(&session), 1);
+        // Clear the dead mount point so the temporary directory can be removed.
+        let _ = std::process::Command::new("fusermount3")
+            .args(["-u", "-z"])
+            .arg(dir.path())
+            .status();
+    }
+
     /// The force flag ends the wait at once.
     #[cfg(target_os = "linux")]
     #[test]
     fn test_force_flag_ends_the_busy_wait() {
+        let _helper = MOUNT_HELPER.read().unwrap();
         let Some((session, _runtime, dir, handle)) = mounted() else {
             return;
         };
