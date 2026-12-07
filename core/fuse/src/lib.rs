@@ -51,8 +51,12 @@ pub mod mount {
             true
         }
 
-        pub fn unmount(self) {
-            drop(self);
+        pub fn force_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            Default::default()
+        }
+
+        pub fn unmount(self) -> bool {
+            true
         }
     }
 
