@@ -557,7 +557,6 @@ mod tests {
 
     /// Held by every test that mounts for real; held exclusively by the one
     /// that changes which mount helper is used.
-    #[cfg(target_os = "linux")]
     static MOUNT_HELPER: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
     /// A real mount of a synthetic in-memory vault, or `None` where FUSE is
@@ -677,13 +676,13 @@ mod tests {
         let released = handle.unmount();
         std::env::remove_var("FUSERMOUNT_PATH");
 
-        assert!(released);
-        assert_eq!(Arc::strong_count(&session), 1);
         // Clear the dead mount point so the temporary directory can be removed.
         let _ = std::process::Command::new("fusermount3")
             .args(["-u", "-z"])
             .arg(dir.path())
             .status();
+        assert!(released);
+        assert_eq!(Arc::strong_count(&session), 1);
     }
 
     /// The force flag ends the wait at once.
