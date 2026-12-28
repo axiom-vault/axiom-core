@@ -28,7 +28,8 @@ pub struct MountOptions {
     pub allow_other: bool,
     /// Enable auto unmount when process exits.
     ///
-    /// fuser rejects this with owner-only access, so it requires `allow_other`.
+    /// With owner-only access (no `allow_other`), fuser accepts this only as
+    /// root or with fusermount3 3.15 or later.
     pub auto_unmount: bool,
     /// Read-only mount.
     pub read_only: bool,

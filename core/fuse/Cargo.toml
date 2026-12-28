@@ -17,7 +17,7 @@ axiomvault-vault = { path = "../vault" }
 axiomvault-storage = { path = "../storage" }
 axiomvault-crypto = { path = "../crypto" }
 
-# FUSE (optional, requires libfuse3-dev or macFUSE)
+# FUSE (optional; mounting requires fusermount3 or macFUSE)
 fuser = { version = "0.23", optional = true }
 libc = { version = "0.2", optional = true }
 

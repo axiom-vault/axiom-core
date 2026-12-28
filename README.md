@@ -68,7 +68,7 @@
 - **Linux (for the FUSE crate):**
 
 ```bash
-sudo apt-get install -y libfuse3-dev
+sudo apt-get install -y fuse3
 ```
 
 ### Build
