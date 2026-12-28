@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use fuser::{
-    BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation,
-    INodeNo, LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow,
-    WriteFlags,
+    Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    KernelConfig, LockOwner, Mode, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate,
+    ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    SecurityContext, SetAttr, WriteFlags,
 };
 use tokio::runtime::Handle;
 use tokio::sync::RwLock;
@@ -455,6 +455,17 @@ impl VaultFilesystem {
 }
 
 impl Filesystem for VaultFilesystem {
+    fn init(&mut self, _req: &Request, _config: &mut KernelConfig) -> std::io::Result<()> {
+        // fuser asks for this by default. It lets the kernel send the parts of
+        // one direct read or write at once and out of order, but writes are
+        // only streamed when they arrive in order: any other one saves the
+        // partial content and buffers the whole file, up to
+        // `MAX_BUFFERED_SIZE`. macFUSE has no such capability.
+        #[cfg(not(target_os = "macos"))]
+        _config.remove_capabilities(fuser::InitFlags::FUSE_ASYNC_DIO);
+        Ok(())
+    }
+
     fn statfs(&self, _req: &Request, _ino: INodeNo, reply: ReplyStatfs) {
         // StorageProvider has no quota API. fuser's default successful response
         // reports zero free blocks, which makes Dolphin reject nonempty copies.
@@ -1010,11 +1021,12 @@ impl Filesystem for VaultFilesystem {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
-        _flags: i32,
+        _mode: Mode,
+        _umask: Mode,
+        _flags: OpenFlags,
         _kill_suid_gid: bool,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let name_str = match name.to_str() {
@@ -1111,9 +1123,10 @@ impl Filesystem for VaultFilesystem {
         _req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        _mode: Mode,
+        _umask: Mode,
         _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let name_str = match name.to_str() {
@@ -1437,21 +1450,14 @@ impl Filesystem for VaultFilesystem {
         &self,
         _req: &Request,
         ino: INodeNo,
-        _mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
-        size: Option<u64>,
-        _atime: Option<TimeOrNow>,
-        _mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
+        attr: SetAttr,
         fh: Option<FileHandle>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<BsdFileFlags>,
         _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
+        // Only the size can change: modes, owners and times are fixed, and
+        // requests to set them succeed without effect.
+        let size = attr.size;
         debug!("setattr: ino={}, size={:?}", u64::from(ino), size);
 
         if let Some(size) = size {

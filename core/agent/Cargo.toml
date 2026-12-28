@@ -34,7 +34,7 @@ axiomvault-app = { path = "../app", optional = true }
 anyhow = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 libc = { version = "0.2", optional = true }
-rpassword = { version = "7.4", optional = true }
+rpassword = { version = "8.0", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "fs", "sync", "time", "rt-multi-thread", "macros", "signal"] }

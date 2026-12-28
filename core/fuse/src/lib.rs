@@ -8,7 +8,7 @@
 //! handling all encryption/decryption transparently through the vault engine.
 //!
 //! # Feature Flags
-//! - `fuse`: Enable FUSE support (requires libfuse3-dev on Linux or macFUSE on macOS)
+//! - `fuse`: Enable FUSE support (mounting requires fusermount3 on Linux or macFUSE on macOS)
 
 #[cfg(feature = "fuse")]
 pub mod filesystem;

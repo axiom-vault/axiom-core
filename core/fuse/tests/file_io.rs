@@ -115,11 +115,7 @@ fn with_storage(test: impl FnOnce(&Path, &Storage)) {
     let handle = mount(
         Arc::new(session),
         mount_point.path(),
-        // `auto_unmount` needs an ACL other than owner-only in fuser 0.17.
-        MountOptions {
-            auto_unmount: false,
-            ..MountOptions::default()
-        },
+        MountOptions::default(),
         runtime.handle().clone(),
     )
     .unwrap();
@@ -679,5 +675,91 @@ fn small_files_read_whole_serve_every_offset() {
         storage.tamper_end_frames();
         let error = fs::read(&path).unwrap_err();
         assert_eq!(error.raw_os_error(), Some(libc::EIO));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_direct_writes_and_reads_stay_streamed() {
+    use std::os::unix::fs::OpenOptionsExt;
+    const ALIGN: usize = 4096;
+    // Many times the largest single FUSE request.
+    const LEN: usize = 16 << 20;
+    with_storage(|root, storage| {
+        let path = root.join("direct.bin");
+        let mut memory = vec![0; LEN + ALIGN];
+        let start = memory.as_ptr().align_offset(ALIGN);
+        let buffer = &mut memory[start..start + LEN];
+        buffer.copy_from_slice(&pattern(LEN));
+
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .unwrap();
+        assert_eq!(file.write_at(buffer, 0).unwrap(), LEN);
+        // A part arriving out of order would have saved the file early.
+        assert!(!storage.has_tree());
+        drop(file);
+
+        buffer.fill(0);
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(&path)
+            .unwrap();
+        assert_eq!(file.read_at(buffer, 0).unwrap(), LEN);
+        assert!(buffer == pattern(LEN));
+    });
+}
+
+#[test]
+fn concurrent_writers_keep_their_content() {
+    const THREADS: usize = 8;
+    const PIECE: usize = 512 << 10;
+    with_mount(|root| {
+        let shared = fs::File::create(root.join("shared")).unwrap();
+        std::thread::scope(|scope| {
+            for index in 0..THREADS {
+                let shared = &shared;
+                scope.spawn(move || {
+                    let content = vec![index as u8 + 1; PIECE];
+                    shared
+                        .write_all_at(&content, (index * PIECE) as u64)
+                        .unwrap();
+                    fs::write(root.join(format!("own-{index}")), &content).unwrap();
+                });
+            }
+        });
+        drop(shared);
+
+        let content = fs::read(root.join("shared")).unwrap();
+        assert_eq!(content.len(), THREADS * PIECE);
+        for (index, piece) in content.chunks(PIECE).enumerate() {
+            let expected = vec![index as u8 + 1; PIECE];
+            assert!(piece == expected, "shared piece {index}");
+            let own = fs::read(root.join(format!("own-{index}"))).unwrap();
+            assert!(own == expected, "own file {index}");
+        }
+    });
+}
+
+#[test]
+fn chmod_succeeds_without_changing_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    with_mount(|root| {
+        let file = root.join("file");
+        let dir = root.join("dir");
+        fs::write(&file, b"content").unwrap();
+        fs::create_dir(&dir).unwrap();
+        for (path, mode) in [(&file, 0o600), (&dir, 0o700)] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+            // Past the attribute cache.
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            let actual = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(actual & 0o7777, mode);
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"content");
     });
 }
