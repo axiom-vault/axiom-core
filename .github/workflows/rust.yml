@@ -45,5 +45,8 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
+    # One at a time: mounting starts fusermount3, and a child process briefly
+    # holds the files other tests have open. Closing them there saves the file
+    # early, which some tests check for.
     - name: Run tests (FUSE)
-      run: cargo test -p axiomvault-fuse --features fuse
+      run: cargo test -p axiomvault-fuse --features fuse -- --test-threads=1
